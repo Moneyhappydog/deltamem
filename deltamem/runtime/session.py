@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import inspect
 import json
 import time
 from dataclasses import dataclass, field
@@ -78,6 +79,23 @@ def _find_subsequence_start(haystack: list[int], needle: list[int]) -> int | Non
         if haystack[start : start + len(needle)] == needle:
             return start
     return None
+
+
+def _supports_model_kwarg(model, name: str) -> bool:
+    try:
+        parameters = inspect.signature(model.forward).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    for parameter in parameters:
+        if parameter.name == name or parameter.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+    return False
+
+
+def _last_logit_forward_kwargs(model) -> dict[str, int]:
+    if _supports_model_kwarg(model, "logits_to_keep"):
+        return {"logits_to_keep": 1}
+    return {}
 
 
 _MAX_CHAT_TEMPLATE_SUFFIX_ROLLBACK_TOKENS = 16
@@ -555,6 +573,7 @@ class DeltaMemChatSession:
                     past_key_values=self.past_key_values,
                     use_cache=True,
                     return_dict=True,
+                    **_last_logit_forward_kwargs(self.model),
                 )
         finally:
             set_delta_mem_write_message_ids(self.model, None)
@@ -647,6 +666,7 @@ class DeltaMemChatSession:
                         past_key_values=self.past_key_values,
                         use_cache=True,
                         return_dict=True,
+                        **_last_logit_forward_kwargs(self.model),
                     )
             finally:
                 set_delta_mem_write_message_ids(self.model, None)
