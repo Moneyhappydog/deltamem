@@ -632,6 +632,134 @@ class DeltaMemAttention(nn.Module):
         self.write_sentence_ids: torch.Tensor | None = None
         self.scan_impl = os.environ.get("DELTA_MEM_SCAN_IMPL", "auto")
 
+    def _sink_swa_config(self) -> tuple[int, int] | None:
+        attention_sink = int(getattr(self.base.config, "delta_mem_attention_sink", 0) or 0)
+        sliding_window = int(getattr(self.base.config, "delta_mem_sink_swa_window", 0) or 0)
+        if attention_sink <= 0 or sliding_window <= 0:
+            return None
+        return attention_sink, sliding_window
+
+    def _apply_sink_swa_attention_mask(
+        self,
+        attention_mask: torch.Tensor | None,
+        *,
+        query_states: torch.Tensor,
+        key_states: torch.Tensor,
+        cache_position: torch.Tensor | None,
+        attention_sink: int,
+        sliding_window: int,
+    ) -> torch.Tensor:
+        batch_size = query_states.size(0)
+        query_len = query_states.size(-2)
+        key_len = key_states.size(-2)
+        device = query_states.device
+        dtype = query_states.dtype
+        min_value = torch.finfo(dtype).min
+
+        if attention_mask is None:
+            combined_mask = torch.zeros(
+                (batch_size, 1, query_len, key_len),
+                device=device,
+                dtype=dtype,
+            )
+        else:
+            combined_mask = attention_mask[:, :, :, :key_len].to(device=device, dtype=dtype)
+
+        key_positions = torch.arange(key_len, device=device).view(1, 1, key_len)
+        if cache_position is not None and cache_position.numel() >= query_len:
+            query_positions = cache_position[-query_len:].to(device=device).view(1, query_len, 1)
+        else:
+            start = max(0, key_len - query_len)
+            query_positions = torch.arange(start, start + query_len, device=device).view(1, query_len, 1)
+
+        causal = key_positions <= query_positions
+        sink = key_positions < attention_sink
+        recent = (query_positions - key_positions) < sliding_window
+        allowed = causal & (sink | recent)
+        return combined_mask.masked_fill((~allowed).unsqueeze(1), min_value)
+
+    def _sink_swa_attention_forward(
+        self,
+        query_states: torch.Tensor,
+        key_states: torch.Tensor,
+        value_states: torch.Tensor,
+        attention_mask: torch.Tensor | None,
+        *,
+        cache_position: torch.Tensor | None,
+        attention_sink: int,
+        sliding_window: int,
+        dropout: float,
+        scaling: float,
+    ) -> tuple[torch.Tensor, None]:
+        if self.num_key_value_groups > 1:
+            key_states = key_states.repeat_interleave(self.num_key_value_groups, dim=1)
+            value_states = value_states.repeat_interleave(self.num_key_value_groups, dim=1)
+
+        batch_size, num_heads, query_len, head_dim = query_states.shape
+        key_len = key_states.size(-2)
+        device = query_states.device
+        min_value = torch.finfo(query_states.dtype).min
+        output = torch.empty_like(query_states)
+        chunk_size = int(getattr(self.base.config, "delta_mem_sink_swa_chunk_size", 128) or 128)
+        chunk_size = max(1, chunk_size)
+
+        key_positions_full = torch.arange(key_len, device=device)
+        if cache_position is not None and cache_position.numel() >= query_len:
+            query_positions_full = cache_position[-query_len:].to(device=device)
+        else:
+            start_position = max(0, key_len - query_len)
+            query_positions_full = torch.arange(
+                start_position,
+                start_position + query_len,
+                device=device,
+            )
+
+        for start in range(0, query_len, chunk_size):
+            end = min(query_len, start + chunk_size)
+            query_chunk = query_states[:, :, start:end, :]
+            query_positions = query_positions_full[start:end]
+            min_query_position = int(query_positions.min().item())
+            max_query_position = int(query_positions.max().item())
+
+            sink_end = min(attention_sink, key_len)
+            recent_start = max(sink_end, min_query_position - sliding_window + 1)
+            recent_end = min(key_len, max_query_position + 1)
+            if recent_end > recent_start:
+                candidate_indices = torch.cat(
+                    [
+                        torch.arange(0, sink_end, device=device),
+                        torch.arange(recent_start, recent_end, device=device),
+                    ]
+                )
+            else:
+                candidate_indices = torch.arange(0, sink_end, device=device)
+            if candidate_indices.numel() == 0:
+                candidate_indices = torch.arange(
+                    max(0, max_query_position),
+                    min(key_len, max_query_position + 1),
+                    device=device,
+                )
+
+            key_chunk = key_states.index_select(-2, candidate_indices)
+            value_chunk = value_states.index_select(-2, candidate_indices)
+            key_positions = key_positions_full.index_select(0, candidate_indices)
+
+            attn_weights = torch.matmul(query_chunk, key_chunk.transpose(2, 3)) * scaling
+            allowed = (key_positions.view(1, 1, 1, -1) <= query_positions.view(1, 1, -1, 1)) & (
+                (key_positions.view(1, 1, 1, -1) < attention_sink)
+                | ((query_positions.view(1, 1, -1, 1) - key_positions.view(1, 1, 1, -1)) < sliding_window)
+            )
+            attn_weights = attn_weights.masked_fill(~allowed, min_value)
+            if attention_mask is not None:
+                mask_chunk = attention_mask[:, :, start:end, :].index_select(-1, candidate_indices)
+                attn_weights = attn_weights + mask_chunk.to(device=device, dtype=attn_weights.dtype)
+
+            attn_weights = torch.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query_states.dtype)
+            attn_weights = F.dropout(attn_weights, p=dropout, training=self.training)
+            output[:, :, start:end, :] = torch.matmul(attn_weights, value_chunk)
+
+        return output.transpose(1, 2).contiguous(), None
+
     def _normalize_query_states(self, states: torch.Tensor) -> torch.Tensor:
         q_norm = getattr(self.base, "q_norm", None)
         if q_norm is None:
@@ -2252,30 +2380,45 @@ class DeltaMemAttention(nn.Module):
                 query_len=query_states.size(-2),
             )
 
-        attention_interface = self.eager_attention_forward
-        use_prefixed_memory = self._synthetic_kv_active() or (
-            self.memory_readout_mode == "latent_context"
-            and latent_slots is not None
-            and latent_slot_valid is not None
-        )
-        if not use_prefixed_memory and self.base.config._attn_implementation != "eager":
-            attention_interface = ALL_ATTENTION_FUNCTIONS[
-                self.base.config._attn_implementation
-            ]
+        sink_swa_config = self._sink_swa_config()
+        if sink_swa_config is not None:
+            attention_sink, sink_swa_window = sink_swa_config
+            attn_output, attn_weights = self._sink_swa_attention_forward(
+                query_states=query_states,
+                key_states=key_states,
+                value_states=value_states,
+                attention_mask=attention_mask_for_attn,
+                cache_position=cache_position,
+                attention_sink=attention_sink,
+                sliding_window=sink_swa_window,
+                dropout=0.0 if not self.training else self.base.attention_dropout,
+                scaling=self.base.scaling,
+            )
+        else:
+            attention_interface = self.eager_attention_forward
+            use_prefixed_memory = self._synthetic_kv_active() or (
+                self.memory_readout_mode == "latent_context"
+                and latent_slots is not None
+                and latent_slot_valid is not None
+            )
+            if not use_prefixed_memory and self.base.config._attn_implementation != "eager":
+                attention_interface = ALL_ATTENTION_FUNCTIONS[
+                    self.base.config._attn_implementation
+                ]
 
-        attn_kwargs = dict(kwargs)
-        if self.sliding_window is not None:
-            attn_kwargs["sliding_window"] = self.sliding_window
-        attn_output, attn_weights = attention_interface(
-            self.base,
-            query_states,
-            key_states,
-            value_states,
-            attention_mask_for_attn,
-            dropout=0.0 if not self.training else self.base.attention_dropout,
-            scaling=self.base.scaling,
-            **attn_kwargs,
-        )
+            attn_kwargs = dict(kwargs)
+            if self.sliding_window is not None:
+                attn_kwargs["sliding_window"] = self.sliding_window
+            attn_output, attn_weights = attention_interface(
+                self.base,
+                query_states,
+                key_states,
+                value_states,
+                attention_mask_for_attn,
+                dropout=0.0 if not self.training else self.base.attention_dropout,
+                scaling=self.base.scaling,
+                **attn_kwargs,
+            )
 
         attn_output = attn_output.reshape(*input_shape, -1).contiguous()
         base_o_output = self.base.o_proj(attn_output)
